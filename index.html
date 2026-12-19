@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Смотрим вместе</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0f0f13;
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    .top-bar {
+      display: flex;
+      gap: 8px;
+      padding: 10px;
+      background: #1a1a22;
+      border-bottom: 1px solid #2c2c38;
+    }
+    .top-bar input {
+      flex: 1;
+      padding: 10px;
+      border-radius: 8px;
+      border: none;
+      background: #2a2a36;
+      color: #fff;
+      outline: none;
+    }
+    .top-bar button, .chat-input button {
+      padding: 10px 16px;
+      border-radius: 8px;
+      border: none;
+      background: #6c5ce7;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .player-wrap {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #000;
+      flex-shrink: 0;
+    }
+    #player { width: 100%; height: 100%; }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      background: #1a1a22;
+      font-size: 13px;
+      color: #aaa;
+    }
+    .controls button {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: none;
+      background: #2c2c38;
+      color: #fff;
+      cursor: pointer;
+    }
+    .chat-box {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .msg {
+      padding: 8px 12px;
+      border-radius: 12px;
+      max-width: 80%;
+      word-break: break-word;
+      font-size: 14px;
+    }
+    .msg.me { background: #6c5ce7; align-self: flex-end; }
+    .msg.other { background: #2a2a36; align-self: flex-start; }
+    .chat-input {
+      display: flex;
+      gap: 8px;
+      padding: 10px;
+      background: #1a1a22;
+      border-top: 1px solid #2c2c38;
+    }
+    .chat-input input {
+      flex: 1;
+      padding: 10px;
+      border-radius: 8px;
+      border: none;
+      background: #2a2a36;
+      color: #fff;
+      outline: none;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="top-bar">
+    <input id="videoUrl" type="text" placeholder="Вставь ссылку на YouTube видео..." />
+    <button onclick="loadVideoFromInput()">Включить</button>
+  </div>
+
+  <div class="player-wrap">
+    <div id="player"></div>
+  </div>
+
+  <div class="controls">
+    <button onclick="syncNow()">Синхронизировать</button>
+    <span id="status">Подключение...</span>
+  </div>
+
+  <div class="chat-box">
+    <div id="messages"></div>
+    <div class="chat-input">
+      <input id="chatMsg" type="text" placeholder="Написать сообщение..." onkeydown="if(event.key==='Enter') sendChat()" />
+      <button onclick="sendChat()">→</button>
+    </div>
+  </div>
+
+  <script>
+    // 1. Данные из Supabase
+    const SUPABASE_URL = 'https://acaaevowsguhookomdsi.supabase.co';
+    const SUPABASE_KEY = 'sb_publishable_XkLCA3P9RFztA-Ka1uk0pQ_mPT_LFXZ';
+    const ROOM_NAME = 'room-dav-love'; // название вашей комнаты
+
+    const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    const channel = supabaseClient.channel(ROOM_NAME, {
+      config: { broadcast: { self: false } }
+    });
+
+    const myId = Math.random().toString(36).slice(2, 9);
+    let player;
+    let isRemoteAction = false;
+    let lastTime = 0;
+
+    // 2. Загрузка YouTube IFrame API
+    const tag = document.createElement('script');
+    tag.src = "https://www.youtube.com/iframe_api";
+    document.head.appendChild(tag);
+
+    function onYouTubeIframeAPIReady() {
+      player = new YT.Player('player', {
+        height: '100%',
+        width: '100%',
+        videoId: 'dQw4w9WgXcQ', // стартовое видео
+        playerVars: { playsinline: 1, rel: 0 },
+        events: {
+          'onStateChange': onPlayerStateChange
+        }
+      });
+
+      // Отслеживание перемотки (каждые 0.8 сек проверяем скачок времени)
+      setInterval(() => {
+        if (!player || typeof player.getCurrentTime !== 'function') return;
+        const current = player.getCurrentTime();
+        if (!isRemoteAction && Math.abs(current - lastTime) > 2.2) {
+          sendEvent('seek', { time: current });
+        }
+        lastTime = current;
+      }, 800);
+    }
+
+    // 3. Обработка Play / Pause
+    function onPlayerStateChange(event) {
+      if (isRemoteAction) {
+        setTimeout(() => { isRemoteAction = false; }, 300);
+        return;
+      }
+      const time = player.getCurrentTime();
+      if (event.data === YT.PlayerState.PLAYING) {
+        sendEvent('play', { time });
+      } else if (event.data === YT.PlayerState.PAUSED) {
+        sendEvent('pause', { time });
+      }
+    }
+
+    // 4. Извлечение ID из любой ссылки YouTube
+    function extractVideoId(url) {
+      const reg = /(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
+      const match = url.match(reg);
+      return match ? match[1] : null;
+    }
+
+    function loadVideoFromInput() {
+      const url = document.getElementById('videoUrl').value.trim();
+      const id = extractVideoId(url);
+      if (!id) return alert('Неверная ссылка на YouTube');
+      player.loadVideoById(id, 0);
+      sendEvent('load', { videoId: id });
+    }
+
+    function syncNow() {
+      if (!player) return;
+      const state = player.getPlayerState();
+      sendEvent(state === YT.PlayerState.PLAYING ? 'play' : 'pause', {
+        time: player.getCurrentTime()
+      });
+    }
+
+    // 5. Отправка и приём событий через Supabase Realtime
+    function sendEvent(type, payload) {
+      channel.send({
+        type: 'broadcast',
+        event: 'sync',
+        payload: { type, ...payload, sender: myId }
+      });
+    }
+
+    channel
+      .on('broadcast', { event: 'sync' }, ({ payload }) => {
+        if (!player || payload.sender === myId) return;
+        isRemoteAction = true;
+
+        if (payload.type === 'load') {
+          player.loadVideoById(payload.videoId, 0);
+        } else if (payload.type === 'play') {
+          if (Math.abs(player.getCurrentTime() - payload.time) > 1.5) {
+            player.seekTo(payload.time, true);
+          }
+          player.playVideo();
+        } else if (payload.type === 'pause') {
+          player.pauseVideo();
+          if (Math.abs(player.getCurrentTime() - payload.time) > 1.5) {
+            player.seekTo(payload.time, true);
+          }
+        } else if (payload.type === 'seek') {
+          player.seekTo(payload.time, true);
+          lastTime = payload.time;
+        }
+      })
+      .on('broadcast', { event: 'chat' }, ({ payload }) => {
+        addMessage(payload.text, false);
+      })
+      .subscribe((status) => {
+        const el = document.getElementById('status');
+        el.textContent = status === 'SUBSCRIBED' ? 'В сети • Синхронизировано' : 'Подключение...';
+      });
+
+    // 6. Чат
+    function sendChat() {
+      const input = document.getElementById('chatMsg');
+      const text = input.value.trim();
+      if (!text) return;
+      addMessage(text, true);
+      channel.send({
+        type: 'broadcast',
+        event: 'chat',
+        payload: { text, sender: myId }
+      });
+      input.value = '';
+    }
+
+    function addMessage(text, isMe) {
+      const box = document.getElementById('messages');
+      const div = document.createElement('div');
+      div.className = 'msg ' + (isMe ? 'me' : 'other');
+      div.textContent = text;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+  </script>
+</body>
+</html>
